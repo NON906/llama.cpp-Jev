@@ -97,10 +97,12 @@ def test_systemone_multiletter_probabilities(question_type, count, alphabets):
     width = len(alphabets)
     labels = ["".join(alphabet[i // math.prod(alphabets[:d]) % alphabets[d]] for d in range(width)) for i in range(count)]
     names = [f"item{i}" for i in range(count)]
-    options = [{"letter": label, "description": None} for label in labels]
-    if question_type == "choice":
-        for option, name in zip(options, names):
+    options: list[dict[str, str | None]] = []
+    for label, name in zip(labels, names):
+        option: dict[str, str | None] = {"letter": label, "description": None}
+        if question_type == "choice":
             option["name"] = name
+        options.append(option)
     payload = {"evidence": "Test", "criterion": "Pick", "options": options}
     messages = [
         {"role": "system", "content": "Apply the supplied criterion to the supplied evidence. Choose exactly one listed option. Respond with only its case-sensitive alphanumeric label, with no explanation or reasoning."},

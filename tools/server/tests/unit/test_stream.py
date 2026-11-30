@@ -169,5 +169,4 @@ def test_stream_resumes_after_reload_during_model_load():
             break
         time.sleep(0.05)
     assert replay is not None, "session never became resumable after the client disconnect"
-    if not saw_503 and loading_misses >= 3:
-        pytest.fail("resume during the load did not answer 503")
+    assert saw_503 or loading_misses < 3, "resume during the load did not answer 503"
