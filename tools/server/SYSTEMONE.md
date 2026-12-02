@@ -1,6 +1,10 @@
 # System One API
 
-`POST /v1/systemone` evaluates typed questions against one state. The request and response follow the [TypeSafe API reference](https://docs.typesafe.ai/api) and [Cloudflare Jev API](https://developers.cloudflare.com/ai/models/typesafe/jev/), with the extensions and probability rules below. This is an API and scoring implementation, not Jev model weights or Jev's probability calibration.
+`POST /v1/systemone` evaluates typed questions against one state.
+
+A GGUF with decision metadata uses that model's decision head. Option limits, prompt layout, and HTTP 400 validation then follow the decision model. See the server README section "TypeSafe-compatible API Endpoints".
+
+A causal language model without decision metadata uses the next-token readout in this document. Invalid requests return HTTP 422. The request and response follow the [TypeSafe API reference](https://docs.typesafe.ai/api) and [Cloudflare Jev API](https://developers.cloudflare.com/ai/models/typesafe/jev/), with the extensions and probability rules below. This is an API and scoring implementation, not Jev model weights or Jev's probability calibration.
 
 ## Running
 
@@ -40,7 +44,13 @@ curl http://localhost:8080/v1/systemone -H "Content-Type: application/json" -d '
 
 ## Media state
 
-Ordinary state objects and arrays remain structured evidence, including fields named `content`. In a state object, a `content` array containing an explicit media part enables the chat media extension. Supported parts are `text`, `image_url`, and `input_audio`. Text paths remain available in evidence; media payloads are passed separately to the projector:
+Media can be given in the same three ways as a decision model, and both model kinds accept all three:
+
+- `files`, or the aliases `images` and `audio`. `files` and `images` are image data URLs unless the URL itself is `data:audio/` or `data:video/`. `audio` entries are audio.
+- A `state` that is an array of chat messages, or an object with a `messages` array. `image_url`, `input_audio`, `input_video`, and `video_url` parts are taken out of the evidence text and passed to the projector.
+- A `state` object whose `content` array contains those parts. Text parts stay in the evidence.
+
+Ordinary state objects and arrays remain structured evidence, including fields named `content`, until a part has an explicit media type. Supported parts are `text`, `image_url`, `input_audio`, `input_video`, and `video_url`. Text paths remain available in evidence; media payloads are passed separately to the projector:
 
 ```json
 {

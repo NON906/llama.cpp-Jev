@@ -75,7 +75,7 @@ struct server_context {
     // this function will block main thread until termination
     void start_loop();
 
-    // terminate main loop (will unblock start_loop)
+    // terminate main loop (will unblock start_loop), readers waiting for a result get an error
     void terminate();
 
     // get the underlaying llama_context, can return nullptr if sleeping
@@ -161,6 +161,8 @@ private:
     std::unique_ptr<server_res_generator> handle_embeddings_impl(const server_http_req & req, task_response_type res_type);
     std::unique_ptr<server_res_generator> handle_rerank_impl(const server_http_req & req);
     std::unique_ptr<server_res_generator> handle_tts_impl(const server_http_req & req, json body);
+    // causal language model without decision metadata: score /v1/systemone from next-token logits
+    std::unique_ptr<server_res_generator> handle_systemone_causal(const server_http_req & req);
     std::unique_ptr<server_res_generator> handle_count_tokens(const server_http_req & req, task_response_type res_type);
 
     // using unique_ptr to allow late initialization of const

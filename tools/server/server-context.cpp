@@ -4,6 +4,7 @@
 #include "base64.hpp"
 #include "server-chat.h"
 #include "server-common.h"
+#include "server-decision.h"
 #include "server-http.h"
 #include "server-task.h"
 #include "server-queue.h"
@@ -16,6 +17,7 @@
 #include "common.h"
 #include "fit.h"
 #include "llama.h"
+#include "../../src/llama-ext.h" // staging API: llama_get_embeddings_pool_span
 #include "log.h"
 #include "sampling.h"
 #include "speculative.h"
@@ -26,8 +28,8 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <functional>
 #include <cinttypes>
+#include <functional>
 #include <deque>
 #include <exception>
 #include <memory>
@@ -159,8 +161,9 @@ struct server_batch {
         std::array<llama_pos, GGML_MROPE_SECTIONS> pos; // only pos[0] is used for text tokens
         bool output;
         bool is_prompt; // for stats tracking
-        int32_t decision_order = 0;
-        int32_t decision_group = 0;
+        int32_t span = 0;
+        int32_t span_type = 0;
+        int32_t attn_scope = 0;
         int32_t i_embd = -1; // row in embd, -1 if this is a token
     };
     std::vector<token> tokens;
@@ -236,14 +239,15 @@ struct server_batch {
         tokens[idx].output = output;
     }
 
-    void set_decision_order(int32_t idx, int32_t order) {
+    void set_span(int32_t idx, int32_t span, int32_t type) {
         GGML_ASSERT(idx >= 0 && idx < (int32_t)tokens.size());
-        tokens[idx].decision_order = order;
+        tokens[idx].span      = span;
+        tokens[idx].span_type = type;
     }
 
-    void set_decision_group(int32_t idx, int32_t group) {
+    void set_attn_scope(int32_t idx, int32_t scope) {
         GGML_ASSERT(idx >= 0 && idx < (int32_t)tokens.size());
-        tokens[idx].decision_group = group;
+        tokens[idx].attn_scope = scope;
     }
 
     // render the sub-batch [off, off + n_tokens) into view, index i in view is index off + i here
@@ -259,8 +263,9 @@ struct server_batch {
             } else {
                 view.add(t.token, t.pos[0], t.id_slot, t.output);
             }
-            view.tokens.back().decision_order = t.decision_order;
-            view.tokens.back().decision_group = t.decision_group;
+            view.tokens.back().span       = t.span;
+            view.tokens.back().span_type  = t.span_type;
+            view.tokens.back().attn_scope = t.attn_scope;
         }
     }
 };
@@ -514,6 +519,10 @@ struct server_slot {
 
     bool can_split() const {
         GGML_ASSERT(task);
+        // a decision over a non-causal context reads the whole prompt in one batch
+        if (task->type == SERVER_TASK_TYPE_DECISION && !llama_get_causal_attn(ctx_tgt)) {
+            return false;
+        }
         // MTP supports splitting - uses task->need_embd() not need_embd()
         if (!task->need_embd()) {
             return true;
@@ -531,11 +540,37 @@ struct server_slot {
         if (pooling == LLAMA_POOLING_TYPE_RANK && llama_get_causal_attn(ctx_tgt)) {
             return true;
         }
+        // a decision task reads its outputs from the last batch
+        if (task->type == SERVER_TASK_TYPE_DECISION) {
+            return true;
+        }
         return false;
+    }
+
+    // set the span and attn scope of the last entry from prompt token i
+    void set_batch_decision(server_batch & batch, int32_t i) const {
+        const auto & decision = task->decision;
+        if (!decision.span.empty() && decision.span[i] != 0) {
+            batch.set_span(batch.size() - 1, decision.span[i], decision.span_types[decision.span[i] - 1]);
+        }
+        if (!decision.attn_scope.empty()) {
+            batch.set_attn_scope(batch.size() - 1, decision.attn_scope[i]);
+        }
     }
 
     bool can_batch_with(server_slot & other_slot) const {
         GGML_ASSERT(task);
+
+        // a joint decision head reads the whole batch
+        if (!task->decision.span.empty() || !other_slot.task->decision.span.empty()) {
+            return false;
+        }
+
+        // lfm3 d1 has no memory, its prompt is read as one flat ubatch and the short convs would mix the sequences
+        // TODO: batch them along the sequence dimension, this needs ubatches of sequences with unequal lengths
+        if (task->decision.no_batching || other_slot.task->decision.no_batching) {
+            return false;
+        }
 
         return task->type == other_slot.task->type
             && inp_embd.size() == other_slot.inp_embd.size()
@@ -1040,6 +1075,8 @@ public:
         return mtmd_cap.chat;
     }
 
+    server_decision_context decision;
+
     server_queue    queue_tasks;
     server_response queue_results;
 
@@ -1320,6 +1357,13 @@ private:
 
         vocab = llama_model_get_vocab(model_tgt);
 
+        try {
+            decision.init(model_tgt);
+        } catch (const std::exception & e) {
+            SRV_ERR("failed to init decision model: %s\n", e.what());
+            return false;
+        }
+
         n_ctx = llama_n_ctx(ctx_tgt);
 
         add_bos_token = llama_vocab_get_add_bos(vocab);
@@ -1585,6 +1629,13 @@ private:
             const int32_t n_batch = llama_n_batch(ctx_tgt);
             const int32_t n_embd  = llama_model_n_embd_inp(model_tgt);
             batch.init(ctx_tgt, std::max(n_batch, params_base.n_parallel), n_embd);
+        }
+
+        // decision requests rarely repeat a state, the prompt cache is opt-in for decision models
+        if (decision.type != COMMON_DECISION_TYPE_NONE && !params_base.cache_ram_explicit) {
+            SRV_INF("%s", "decision model: prompt cache disabled by default, use `--cache-ram N` to enable it\n");
+            params_base.cache_ram_mib    = 0;
+            params_base.cache_idle_slots = false;
         }
 
         if (params_base.cache_ram_mib != 0) {
@@ -2459,6 +2510,98 @@ private:
         queue_results.send(std::move(res));
     }
 
+    void send_decision(const server_slot & slot, const common_batch & batch, int32_t i_batch) {
+        auto res = std::make_unique<server_task_result_decision>();
+        res->id       = slot.task->id;
+        res->index    = slot.task->index;
+        res->n_tokens = slot.task->n_tokens();
+
+        const auto & decision = slot.task->decision;
+
+        if (decision.pooled) {
+            const float * embd = llama_get_embeddings_seq(slot.ctx_tgt, slot.id);
+            if (embd == nullptr) {
+                send_error(slot, "failed to get the class scores", ERROR_TYPE_SERVER);
+                return;
+            }
+            res->scores.assign(embd, embd + llama_model_n_embd_out(model_tgt));
+        } else if (!decision.labels.empty()) {
+            const int32_t n_vocab = llama_vocab_n_tokens(vocab);
+            const size_t  n_out   = decision.label_groups.empty() ? decision.labels.size() : decision.label_groups.size();
+            GGML_ASSERT(decision.label_pos.empty() || decision.label_pos.size() == n_out);
+            size_t i = 0;
+            for (size_t o = 0; o < n_out; o++) {
+                const int32_t i_out  = decision.label_pos.empty() ? i_batch : i_batch - (slot.task->n_tokens() - 1 - decision.label_pos[o]);
+                const float * logits = llama_get_logits_ith(slot.ctx_tgt, i_out);
+                if (logits == nullptr) {
+                    send_error(slot, "failed to get logits", ERROR_TYPE_SERVER);
+                    return;
+                }
+                const size_t n = decision.label_groups.empty() ? 1 : decision.label_groups[o];
+                GGML_ASSERT(n > 0 && i + n <= decision.labels.size());
+                float score = -INFINITY;
+                for (size_t j = i; j < i + n; j++) {
+                    GGML_ASSERT(decision.labels[j] >= 0 && decision.labels[j] < n_vocab);
+                    score = std::max(score, logits[decision.labels[j]]);
+                }
+                res->scores.push_back(score);
+                i += n;
+            }
+        } else {
+            // the outputs of this slot in this batch are the last tokens of the prompt
+            std::vector<int32_t> idx;
+            for (int i = 0; i < batch.size(); ++i) {
+                if (batch.tokens[i].output && batch.tokens[i].seq_id == slot.id) {
+                    idx.push_back(i);
+                }
+            }
+            const int32_t pos_first = slot.prompt.n_tokens() - (int32_t) idx.size();
+            auto get_embd = [&](int32_t pos) -> const float * {
+                const int32_t i = pos - pos_first;
+                return i >= 0 && i < (int32_t) idx.size() ? llama_get_embeddings_ith(slot.ctx_tgt, idx[i]) : nullptr;
+            };
+
+            // joint head (decision model): one score per option span
+            for (size_t i = 0; i < decision.span_types.size(); i++) {
+                if (decision.span_types[i] != LLAMA_POOL_SPAN_TYPE_DECISION_OPTION) {
+                    continue;
+                }
+                const float * embd = llama_get_embeddings_pool_span(slot.ctx_tgt, i + 1);
+                if (embd == nullptr) {
+                    send_error(slot, "failed to get embeddings", ERROR_TYPE_SERVER);
+                    return;
+                }
+                res->scores.push_back(embd[0]);
+            }
+
+            const int32_t n_embd_out = llama_model_n_embd_out(model_tgt);
+            const int32_t n_pointer  = n_embd_out / 2;
+            const float * embd_q = decision.pointer >= 0 ? get_embd(decision.pointer) : nullptr;
+            GGML_ASSERT(decision.column >= 0 && decision.column < n_embd_out);
+
+            for (const int32_t marker : decision.markers) {
+                const float * embd = get_embd(marker);
+                if (embd == nullptr || (decision.pointer >= 0 && embd_q == nullptr)) {
+                    send_error(slot, "failed to get embeddings, the question and its options must fit in one batch", ERROR_TYPE_SERVER);
+                    return;
+                }
+                if (decision.pointer < 0) {
+                    res->scores.push_back(embd[decision.column]);
+                    continue;
+                }
+                float dot = 0.0f;
+                for (int32_t i = 0; i < n_pointer; i++) {
+                    dot += embd_q[i] * embd[n_pointer + i];
+                }
+                res->scores.push_back(dot / sqrtf((float) n_pointer));
+            }
+        }
+
+        SLT_DBG(slot, "%s", "sending decision result\n");
+
+        queue_results.send(std::move(res));
+    }
+
     void send_rerank(const server_slot & slot, const common_batch & batch) {
         auto res = std::make_unique<server_task_result_rerank>();
         res->id       = slot.task->id;
@@ -2871,8 +3014,14 @@ private:
             case SERVER_TASK_TYPE_EMBEDDING:
             case SERVER_TASK_TYPE_RERANK:
             case SERVER_TASK_TYPE_TTS:
+            case SERVER_TASK_TYPE_DECISION:
             case SERVER_TASK_TYPE_SYSTEMONE:
                 {
+                    if (task.need_sampling() && !decision.can_generate()) {
+                        send_error(task, "This model is a decision model without text generation, use /v1/systemone", ERROR_TYPE_NOT_SUPPORTED);
+                        break;
+                    }
+
                     // special case: if input is provided via CLI, tokenize it first
                     // otherwise, no need to tokenize as it's already done inside the HTTP thread
                     if (task.cli) {
@@ -3903,7 +4052,8 @@ private:
                         }
 
                         // TODO: support memory-less logits computation
-                        if (slot.task->need_logits() && !llama_get_memory(ctx_tgt)) {
+                        // a decision reads its logits from the one batch of its prompt
+                        if (slot.task->need_logits() && !llama_get_memory(ctx_tgt) && slot.task->type != SERVER_TASK_TYPE_DECISION) {
                             send_error(slot, "the current context does not support logits computation. skipping", ERROR_TYPE_SERVER);
                             slot.release();
                             return;
@@ -3942,6 +4092,18 @@ private:
                                 return;
                             }
 
+                            // the outputs of a decision are read from one batch
+                            const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+                            if (n_decision_first >= 0 && slot.task->n_tokens() - n_decision_first > n_batch) {
+                                send_error(slot,
+                                           string_format("the question and its options (%d tokens) are too large to process. "
+                                                         "increase the batch size (current batch size: %d)",
+                                                         slot.task->n_tokens() - n_decision_first, n_batch),
+                                           ERROR_TYPE_INVALID_REQUEST);
+                                slot.release();
+                                return;
+                            }
+
                             if (slot.task->params.cache_prompt && !slot.task->is_stateless()) {
                                 // reuse any previously computed tokens that are common with the new prompt
                                 n_past = slot.prompt.tokens.get_common_prefix(input_tokens);
@@ -3949,6 +4111,11 @@ private:
                                 // the children start from the shared prefix, do not go past it
                                 if (slot.task->n_tokens_shared > 0) {
                                     n_past = std::min(n_past, slot.task->n_tokens_shared);
+                                }
+
+                                // the outputs of a decision are read from the batch, so its first position must be evaluated
+                                if (n_decision_first >= 0) {
+                                    n_past = std::min(n_past, n_decision_first);
                                 }
 
                                 // if there is an alora invoked, don't cache after the invocation start
@@ -4272,6 +4439,8 @@ private:
                     const auto & spans = slot.task->params.message_spans;
                     const auto last_user_pos = spans.last_user_message_pos();
 
+                    const int32_t n_decision_first = slot.task->type == SERVER_TASK_TYPE_DECISION ? slot.task->decision.pos_first() : -1;
+
                     // add prompt tokens for processing in the current batch
                     while (slot.prompt.n_tokens() < slot.task->n_tokens() && batch.size() < n_batch) {
                         // get next token to process
@@ -4282,6 +4451,11 @@ private:
 
                         // stop at the end of the shared prefix, the children are started from this state
                         if (wait_shared && slot.prompt.n_tokens() == slot.task->n_tokens_shared) {
+                            break;
+                        }
+
+                        // the outputs of a decision are read from one batch, do not split them
+                        if (slot.prompt.n_tokens() == n_decision_first && batch.size() + slot.task->n_tokens() - n_decision_first > n_batch) {
                             break;
                         }
 
@@ -4301,6 +4475,7 @@ private:
                             /* pos       = */ slot.prompt.tokens.pos_next(),
                             /* output    = */ slot.need_embd(),
                             /* is_prompt = */ true);
+                        slot.set_batch_decision(batch, slot.prompt.n_tokens());
                         slot.prompt.tokens.push_back(cur_tok);
 
                         // break at the last user message, or at user messages at least min step past the last checkpoint
@@ -4353,6 +4528,11 @@ private:
 
                         // extract the logits only for the last token
                         batch.set_output(batch.size() - 1, true);
+
+                        // and at the answer of each packed question
+                        for (const int32_t pos : slot.task->decision.label_pos) {
+                            batch.set_output(batch.size() - slot.task->n_tokens() + pos, true);
+                        }
 
                         slot.stats.n_gen = 0;
                         slot.i_batch     = batch.size() - 1;
@@ -4423,6 +4603,7 @@ private:
                     /* output    = */ slot.need_embd(),
                     /* is_prompt = */ true);
                 GGML_ASSERT(add_ok);
+                slot.set_batch_decision(batch, cur_token_idx);
                 slot.prompt.tokens.push_back(cur_tok);
                 continue;
             }
@@ -4640,6 +4821,13 @@ private:
 
                 if (slot.task->type == SERVER_TASK_TYPE_RERANK) {
                     send_rerank(slot, batch.view);
+                    slot.release();
+                    slot.i_batch = -1;
+                    return;
+                }
+
+                if (slot.task->type == SERVER_TASK_TYPE_DECISION) {
+                    send_decision(slot, batch.view, slot.i_batch - off);
                     slot.release();
                     slot.i_batch = -1;
                     return;
@@ -5020,6 +5208,7 @@ void server_context::start_loop() {
 
 void server_context::terminate() {
     impl->queue_tasks.terminate();
+    impl->queue_results.terminate();
 }
 
 llama_context * server_context::get_llama_context() const {
@@ -5546,6 +5735,7 @@ json server_routes::get_model_info() const {
     return get_res_model_info(*meta);
 }
 
+// causal /v1/systemone: one prompt per question, next-token logits of letter labels
 struct systemone_question {
     static constexpr char alphabet[] = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
     static constexpr size_t alphabet_size = sizeof(alphabet) - 1;
@@ -5580,8 +5770,15 @@ struct systemone_question {
             throw std::invalid_argument("model must be a non-empty string");
         }
         for (const auto & field : body.items()) {
-            if (field.key() != "state" && field.key() != "questions" && field.key() != "model") {
-                throw std::invalid_argument("Unknown systemone field: " + field.key());
+            const std::string & key = field.key();
+            if (key == "videos") {
+                if (!field.value().is_null() && !field.value().empty()) {
+                    throw std::invalid_argument("\"videos\" is not supported");
+                }
+                continue;
+            }
+            if (key != "state" && key != "questions" && key != "model" && key != "files" && key != "images" && key != "audio") {
+                throw std::invalid_argument("Unknown systemone field: " + key);
             }
         }
         std::vector<systemone_question> result;
@@ -5591,9 +5788,9 @@ struct systemone_question {
             if (item.key().empty() || !value.is_object() || !value.contains("type") || !value.at("type").is_string() || !value.contains("instructions")) {
                 throw std::invalid_argument(field + " must be a named question with a string type and instructions");
             }
-            for (const auto & field : value.items()) {
-                if (field.key() != "type" && field.key() != "instructions" && field.key() != "criteria") {
-                    throw std::invalid_argument("Unknown field in questions." + item.key() + ": " + field.key());
+            for (const auto & qfield : value.items()) {
+                if (qfield.key() != "type" && qfield.key() != "instructions" && qfield.key() != "criteria") {
+                    throw std::invalid_argument("Unknown field in questions." + item.key() + ": " + qfield.key());
                 }
             }
             systemone_question question;
@@ -5694,49 +5891,114 @@ struct systemone_question {
         return result;
     }
 
-    json messages(const json & state, bool allow_image, bool allow_audio) const {
-        json evidence = state;
-        json content = json::array();
-        bool has_media = false;
-        if (state.is_object() && state.contains("content") && state.at("content").is_array()) {
-            for (const auto & part : state.at("content")) {
-                const std::string type = part.is_object() ? json_value(part, "type", std::string()) : "";
-                has_media |= type == "image_url" || type == "input_audio" || type == "input_video";
+    static bool is_media_type(const std::string & type) {
+        return type == "image_url" || type == "input_audio" || type == "input_video" || type == "video_url";
+    }
+
+    static json part_for_url(const std::string & url, const char * force_type) {
+        std::string type = force_type != nullptr ? force_type : "image_url";
+        if (force_type == nullptr) {
+            if (string_starts_with(url, "data:audio/")) {
+                type = "input_audio";
+            } else if (string_starts_with(url, "data:video/")) {
+                type = "input_video";
             }
         }
-        if (has_media) {
-            content = state.at("content");
-            // Keep text parts and their paths in evidence; do not send base64 as text.
-            for (auto & part : evidence["content"]) {
-                if (part.is_object() && json_value(part, "type", std::string()) != "text") {
-                    part = {{"type", json_value(part, "type", std::string())}};
+        if (type == "input_audio") {
+            return json{{"type", "input_audio"}, {"input_audio", {{"data", url}}}};
+        }
+        if (type == "input_video") {
+            return json{{"type", "input_video"}, {"input_video", {{"url", url}}}};
+        }
+        return json{{"type", "image_url"}, {"image_url", {{"url", url}}}};
+    }
+
+    static void absorb_media(json & parts, json & content) {
+        if (!parts.is_array()) {
+            return;
+        }
+        bool has_media = false;
+        for (const auto & part : parts) {
+            const std::string type = part.is_object() ? json_value(part, "type", std::string()) : "";
+            has_media |= is_media_type(type);
+        }
+        if (!has_media) {
+            return;
+        }
+        for (auto & part : parts) {
+            if (!part.is_object()) {
+                continue;
+            }
+            const std::string type = json_value(part, "type", std::string());
+            if (!is_media_type(type)) {
+                continue;
+            }
+            content.push_back(part);
+            part = {{"type", type}};
+        }
+    }
+
+    static void validate_media_part(const json & part, bool allow_image, bool allow_audio, bool allow_video) {
+        if (!part.is_object() || !part.contains("type") || !part.at("type").is_string()) {
+            throw std::invalid_argument("state.content requires typed content parts");
+        }
+        const std::string type = part.at("type");
+        const bool video = type == "input_video" || type == "video_url";
+        if (type != "image_url" && type != "input_audio" && !video) {
+            throw std::invalid_argument("state.content supports text, image_url, input_audio and input_video only");
+        }
+        if ((type == "image_url" && !allow_image) || (type == "input_audio" && !allow_audio) || (video && !allow_video)) {
+            throw std::invalid_argument("state media is not supported by the loaded model; use a matching model and --mmproj");
+        }
+        if (!part.contains(type) || (!part.at(type).is_object() && !part.at(type).is_string())) {
+            throw std::invalid_argument("Media content requires an image_url, input_audio or input_video object");
+        }
+        const auto & media = part.at(type);
+        std::string url;
+        if (media.is_string()) {
+            url = media.get<std::string>();
+        } else if (type == "input_audio" && media.contains("data") && media.at("data").is_string()) {
+            url = media.at("data").get<std::string>();
+        } else if (media.contains("url") && media.at("url").is_string()) {
+            url = media.at("url").get<std::string>();
+        }
+        if (url.empty()) {
+            throw std::invalid_argument("Media content requires a non-empty URL or base64 data string");
+        }
+    }
+
+    json messages(const json & body, bool allow_image, bool allow_audio, bool allow_video) const {
+        const json & state = body.at("state");
+        json evidence = state;
+        json content = json::array();
+        for (const char * key : {"files", "images", "audio"}) {
+            if (!body.contains(key) || body.at(key).is_null()) {
+                continue;
+            }
+            if (!body.at(key).is_array()) {
+                throw std::invalid_argument(string_format("\"%s\" must be an array", key));
+            }
+            const char * force = std::string(key) == "audio" ? "input_audio" : (std::string(key) == "images" ? "image_url" : nullptr);
+            for (const auto & item : body.at(key)) {
+                if (!item.is_string() || item.get<std::string>().empty()) {
+                    throw std::invalid_argument(string_format("\"%s\" entries must be non-empty strings", key));
+                }
+                content.push_back(part_for_url(item.get<std::string>(), force));
+            }
+        }
+        const bool wrapped = state.is_object() && state.contains("messages") && state.at("messages").is_array();
+        if (state.is_array() || wrapped) {
+            json & messages_ev = wrapped ? evidence["messages"] : evidence;
+            for (auto & msg : messages_ev) {
+                if (msg.is_object() && msg.contains("content") && msg.at("content").is_array()) {
+                    absorb_media(msg["content"], content);
                 }
             }
-            for (const auto & part : content) {
-                if (!part.is_object() || !part.contains("type") || !part.at("type").is_string()) {
-                    throw std::invalid_argument("state.content requires typed content parts");
-                }
-                const std::string type = part.at("type");
-                if (type == "text") {
-                    if (!part.contains("text") || !part.at("text").is_string()) {
-                        throw std::invalid_argument("text content requires a text string");
-                    }
-                } else if (type == "image_url" || type == "input_audio") {
-                    if ((type == "image_url" && !allow_image) || (type == "input_audio" && !allow_audio)) {
-                        throw std::invalid_argument("state media is not supported by the loaded model; use a matching model and --mmproj");
-                    }
-                    if (!part.contains(type) || !part.at(type).is_object()) {
-                        throw std::invalid_argument("Media content requires an image_url or input_audio object");
-                    }
-                    const auto & media = part.at(type);
-                    const char * key = type == "input_audio" && media.contains("data") ? "data" : "url";
-                    if (!media.contains(key) || !media.at(key).is_string() || media.at(key).get<std::string>().empty()) {
-                        throw std::invalid_argument("Media content requires a non-empty URL or base64 data string");
-                    }
-                } else {
-                    throw std::invalid_argument("state.content supports text, image_url and input_audio only");
-                }
-            }
+        } else if (state.is_object() && state.contains("content") && state.at("content").is_array()) {
+            absorb_media(evidence["content"], content);
+        }
+        for (const auto & part : content) {
+            validate_media_part(part, allow_image, allow_audio, allow_video);
         }
         json options = json::array();
         for (size_t i = 0; i < keys.size(); ++i) {
@@ -5823,6 +6085,106 @@ struct systemone_question {
     }
 };
 
+std::unique_ptr<server_res_generator> server_routes::handle_systemone_causal(const server_http_req & req) {
+    auto res = create_response();
+    if (params.embedding) {
+        res->error(format_error_response("systemone requires a causal language model without --embedding or --reranking", ERROR_TYPE_NOT_SUPPORTED));
+        return res;
+    }
+    const json body = json::parse(req.body);
+    const auto questions = systemone_question::parse(body);
+    auto & rd = res->rd;
+    std::vector<server_task> tasks;
+    struct readout {
+        size_t question;
+        size_t offset;
+        size_t stride;
+    };
+    std::vector<readout> readouts;
+    std::vector<std::vector<double>> probabilities;
+    for (const auto & question : questions) {
+        probabilities.emplace_back(question.keys.size(), 1.0);
+        json chat = {
+            {"messages", question.messages(body, meta->has_inp_image, meta->has_inp_audio, meta->has_inp_video)},
+            {"chat_template_kwargs", {{"enable_thinking", false}}},
+        };
+        std::vector<raw_buffer> files;
+        common_chat_session session;
+        const json parsed = oaicompat_chat_params_parse(ctx_server.vocab, chat, meta->chat_params, files, session);
+        const std::string prompt = parsed.at("prompt");
+        const auto prefix = common_tokenize(ctx_server.vocab, prompt, true, true);
+        llama_tokens letters;
+        for (size_t i = 0; i < question.alphabet_sizes.back(); ++i) {
+            const std::string label(1, systemone_question::alphabet[i]);
+            const auto extended = common_tokenize(ctx_server.vocab, prompt + label, true, true);
+            if (extended.size() != prefix.size() + 1 || !std::equal(prefix.begin(), prefix.end(), extended.begin()) ||
+                common_token_to_piece(ctx_server.vocab, extended.back()) != label ||
+                std::find(letters.begin(), letters.end(), extended.back()) != letters.end()) {
+                throw std::invalid_argument("Answer label " + label + " is not a distinct single token at the answer boundary for this model and chat template");
+            }
+            letters.push_back(extended.back());
+        }
+        server_tokens tokens;
+        if (ctx_server.mctx) {
+            tokens = process_mtmd_prompt(ctx_server.mctx, prompt, files, ctx_server.init_opt);
+        } else {
+            tokens = std::move(tokenize_input_prompts(ctx_server.vocab, nullptr, prompt, true, true, ctx_server.init_opt)[0]);
+        }
+        const size_t width = question.alphabet_sizes.size();
+        if (tokens.empty() || tokens.size() + width - 1 >= size_t(meta->slot_n_ctx)) {
+            throw std::invalid_argument("systemone prompt is empty or exceeds the slot context; increase --ctx-size");
+        }
+        size_t stride = 1;
+        for (size_t depth = 0; depth < width; ++depth) {
+            const size_t count = question.alphabet_sizes[depth];
+            for (size_t offset = 0; offset < stride && offset < question.keys.size(); ++offset) {
+                server_task task(SERVER_TASK_TYPE_SYSTEMONE);
+                task.id = rd.get_new_id();
+                task.params.cache_prompt = depth > 0;
+                task.tokens = tokens.clone();
+                size_t index = offset;
+                for (size_t i = 0; i < depth; ++i) {
+                    task.tokens.push_back(letters[index % question.alphabet_sizes[i]]);
+                    index /= question.alphabet_sizes[i];
+                }
+                task.systemone_tokens.assign(letters.begin(), letters.begin() + count);
+                readouts.push_back({probabilities.size() - 1, offset, stride});
+                tasks.push_back(std::move(task));
+            }
+            if (depth + 1 < width) {
+                stride *= count;
+            }
+        }
+    }
+    rd.post_tasks(std::move(tasks));
+    auto results = rd.wait_for_all(req.should_stop);
+    if (results.is_terminated) {
+        return res;
+    }
+    if (results.error) {
+        res->error(results.error->to_json());
+        return res;
+    }
+    json answers = json::object();
+    int64_t input_tokens = 0;
+    for (const auto & result : results.results) {
+        const auto * scored = dynamic_cast<const server_task_result_systemone *>(result.get());
+        GGML_ASSERT(scored != nullptr);
+        const auto & readout = readouts[scored->index];
+        const auto conditional = systemone_question::probabilities(scored->logits);
+        auto & joint = probabilities[readout.question];
+        for (size_t i = readout.offset; i < joint.size(); i += readout.stride) {
+            joint[i] *= conditional[(i / readout.stride) % conditional.size()];
+        }
+        input_tokens += scored->n_tokens;
+    }
+    for (size_t i = 0; i < questions.size(); ++i) {
+        answers[questions[i].name] = questions[i].answer(probabilities[i]);
+    }
+    res->ok({{"model", meta->model_name}, {"answers", answers}, {"usage", {{"input_tokens", input_tokens}, {"output_tokens", 0}}}});
+    return res;
+}
+
 // body of /tts and /v1/audio/speech; multipart form fields arrive as strings, the numeric and boolean params get their types back
 static json parse_tts_body(const server_http_req & req) {
     json body = json::parse(req.body);
@@ -5831,7 +6193,7 @@ static json parse_tts_body(const server_http_req & req) {
             body[k] = std::stoll(body[k].get<std::string>());
         }
     }
-    for (const char * k : { "top_p", "temperature", "repeat_penalty", "speed", "loudness", "cfg_scale" }) {
+    for (const char * k : { "top_p", "temperature", "repeat_penalty", "repetition_penalty", "speed", "loudness", "cfg_scale" }) {
         if (body.contains(k) && body[k].is_string()) {
             body[k] = std::stof(body[k].get<std::string>());
         }
@@ -6616,101 +6978,115 @@ void server_routes::init_routes() {
 
     this->post_systemone = [this](const server_http_req & req) {
         auto res = create_response();
-        if (params.embedding) {
-            res->error(format_error_response("systemone requires a causal language model without --embedding or --reranking", ERROR_TYPE_NOT_SUPPORTED));
+        const auto & decision = ctx_server.decision;
+        if (decision.type == COMMON_DECISION_TYPE_NONE) {
+            // a normal causal GGUF has no decision head; score the same API from next-token logits
+            try {
+                return handle_systemone_causal(req);
+            } catch (const std::invalid_argument & e) {
+                json err = format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST);
+                err["code"] = 422;
+                res->error(err);
+                return res;
+            } catch (const common_json_error & e) {
+                json err = format_error_response(e.what(), ERROR_TYPE_INVALID_REQUEST);
+                err["code"] = 422;
+                res->error(err);
+                return res;
+            }
+        }
+
+        const json body = json::parse(req.body);
+        const auto questions = decision.parse_questions(body, meta->has_inp_audio);
+        const size_t set_size = decision.set_size(questions);
+
+        std::vector<raw_buffer> files;
+        const json state = decision.prepare_state(decision.parse_state(body, files, params.media_path, params.media_allow_private_urls));
+        const bool has_media_cap = meta->has_inp_image || meta->has_inp_audio || meta->has_inp_video;
+        if (!files.empty() && (!decision.can_use_images() || !has_media_cap)) {
+            res->error(format_error_response("This server does not support image input for decisions. For a model that supports it, start it with `--mmproj`", ERROR_TYPE_NOT_SUPPORTED));
             return res;
         }
-        const json body = json::parse(req.body);
-        const auto questions = systemone_question::parse(body);
+
+        // one task per variant of each question, or one task for all the questions, or per packed set
+        const bool is_packed = decision.is_joint() || set_size > 0;
         auto & rd = res->rd;
-        std::vector<server_task> tasks;
-        struct readout {
-            size_t question;
-            size_t offset;
-            size_t stride;
-        };
-        std::vector<readout> readouts;
-        std::vector<std::vector<double>> probabilities;
-        for (const auto & question : questions) {
-            probabilities.emplace_back(question.keys.size(), 1.0);
-            json chat = {
-                {"messages", question.messages(body.at("state"), meta->has_inp_image, meta->has_inp_audio)},
-                {"chat_template_kwargs", {{"enable_thinking", false}}},
-            };
-            std::vector<raw_buffer> files;
-            common_chat_session session;
-            const json parsed = oaicompat_chat_params_parse(ctx_server.vocab, chat, meta->chat_params, files, session);
-            const std::string prompt = parsed.at("prompt");
-            const auto prefix = common_tokenize(ctx_server.vocab, prompt, true, true);
-            llama_tokens letters;
-            for (size_t i = 0; i < question.alphabet_sizes.back(); ++i) {
-                const std::string label(1, systemone_question::alphabet[i]);
-                const auto extended = common_tokenize(ctx_server.vocab, prompt + label, true, true);
-                if (extended.size() != prefix.size() + 1 || !std::equal(prefix.begin(), prefix.end(), extended.begin()) ||
-                    common_token_to_piece(ctx_server.vocab, extended.back()) != label ||
-                    std::find(letters.begin(), letters.end(), extended.back()) != letters.end()) {
-                    throw std::invalid_argument("Answer label " + label + " is not a distinct single token at the answer boundary for this model and chat template");
-                }
-                letters.push_back(extended.back());
-            }
-            server_tokens tokens;
-            if (ctx_server.mctx) {
-                tokens = process_mtmd_prompt(ctx_server.mctx, prompt, files, ctx_server.init_opt);
-            } else {
-                tokens = std::move(tokenize_input_prompts(ctx_server.vocab, nullptr, prompt, true, true, ctx_server.init_opt)[0]);
-            }
-            const size_t width = question.alphabet_sizes.size();
-            if (tokens.empty() || tokens.size() + width - 1 >= size_t(meta->slot_n_ctx)) {
-                throw std::invalid_argument("systemone prompt is empty or exceeds the slot context; increase --ctx-size");
-            }
-            size_t stride = 1;
-            for (size_t depth = 0; depth < width; ++depth) {
-                const size_t count = question.alphabet_sizes[depth];
-                for (size_t offset = 0; offset < stride && offset < question.keys.size(); ++offset) {
-                    server_task task(SERVER_TASK_TYPE_SYSTEMONE);
+        {
+            std::vector<server_task> tasks;
+            if (decision.is_joint()) {
+                server_task task = server_task(SERVER_TASK_TYPE_DECISION);
+                task.id = rd.get_new_id();
+                decision.fill_task_joint(state, questions, files, ctx_server.mctx, ctx_server.init_opt, task);
+                tasks.push_back(std::move(task));
+            } else if (set_size > 0) {
+                for (size_t i = 0; i < questions.size(); i += set_size) {
+                    const std::vector<server_decision_question> set(questions.begin() + i, questions.begin() + std::min(questions.size(), i + set_size));
+                    server_task task = server_task(SERVER_TASK_TYPE_DECISION);
                     task.id = rd.get_new_id();
-                    task.params.cache_prompt = depth > 0;
-                    task.tokens = tokens.clone();
-                    size_t index = offset;
-                    for (size_t i = 0; i < depth; ++i) {
-                        task.tokens.push_back(letters[index % question.alphabet_sizes[i]]);
-                        index /= question.alphabet_sizes[i];
-                    }
-                    task.systemone_tokens.assign(letters.begin(), letters.begin() + count);
-                    readouts.push_back({probabilities.size() - 1, offset, stride});
+                    decision.fill_task_set(state, set, files, ctx_server.mctx, ctx_server.init_opt, task);
                     tasks.push_back(std::move(task));
                 }
-                if (depth + 1 < width) {
-                    stride *= count;
+            } else {
+                for (const auto & question : questions) {
+                    for (size_t variant = 0; variant < decision.n_variants(question); variant++) {
+                        server_task task = server_task(SERVER_TASK_TYPE_DECISION);
+                        task.id = rd.get_new_id();
+                        decision.fill_task(state, questions, question, variant, files, ctx_server.mctx, ctx_server.init_opt, task);
+                        tasks.push_back(std::move(task));
+                    }
                 }
             }
-        }
-        rd.post_tasks(std::move(tasks));
-        auto results = rd.wait_for_all(req.should_stop);
-        if (results.is_terminated) {
-            return res;
-        }
-        if (results.error) {
-            res->error(results.error->to_json());
-            return res;
-        }
-        json answers = json::object();
-        int64_t input_tokens = 0;
-        for (const auto & result : results.results) {
-            const auto * scored = dynamic_cast<const server_task_result_systemone *>(result.get());
-            GGML_ASSERT(scored != nullptr);
-            const auto & readout = readouts[scored->index];
-            const auto conditional = systemone_question::probabilities(scored->logits);
-            auto & joint = probabilities[readout.question];
-            for (size_t i = readout.offset; i < joint.size(); i += readout.stride) {
-                joint[i] *= conditional[(i / readout.stride) % conditional.size()];
+            if (decision.can_share_prompt()) {
+                tasks = server_decision_group_tasks(std::move(tasks), params.n_parallel);
             }
-            input_tokens += scored->n_tokens;
+            rd.post_tasks(std::move(tasks));
         }
-        for (size_t i = 0; i < questions.size(); ++i) {
-            answers[questions[i].name] = questions[i].answer(probabilities[i]);
+
+        auto all_results = rd.wait_for_all(req.should_stop);
+
+        if (all_results.is_terminated) {
+            return res; // connection is closed
+        } else if (all_results.error) {
+            res->error(all_results.error->to_json());
+            return res;
         }
-        res->ok({{"model", meta->model_name}, {"answers", answers}, {"usage", {{"input_tokens", input_tokens}, {"output_tokens", 0}}}});
+
+        json answers = json::object();
+        int32_t n_tokens = 0;
+        size_t i_result = 0;
+        size_t i_score  = 0;
+        for (const auto & question : questions) {
+            std::vector<std::vector<float>> scores;
+            if (is_packed) {
+                auto * result = dynamic_cast<server_task_result_decision *>(all_results.results[i_result].get());
+                GGML_ASSERT(result != nullptr && i_score + question.options.size() <= result->scores.size());
+                scores.emplace_back(result->scores.begin() + i_score, result->scores.begin() + i_score + question.options.size());
+                if (i_score == 0) {
+                    n_tokens += result->n_tokens;
+                }
+                i_score += question.options.size();
+                if (i_score == result->scores.size()) {
+                    i_result++;
+                    i_score = 0;
+                }
+            }
+            for (size_t variant = 0; !is_packed && variant < decision.n_variants(question); variant++) {
+                auto * result = dynamic_cast<server_task_result_decision *>(all_results.results[i_result++].get());
+                GGML_ASSERT(result != nullptr);
+                scores.push_back(result->scores);
+                n_tokens += result->n_tokens;
+            }
+            answers[question.id] = decision.format_answer(question, scores, !files.empty());
+        }
+
+        res->ok(json{
+            {"model",   meta->model_name},
+            {"answers", answers},
+            {"usage",   {
+                {"input_tokens",  n_tokens},
+                {"output_tokens", 0},
+            }},
+        });
         return res;
     };
 

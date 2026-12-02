@@ -2,12 +2,16 @@
 
 #include "../tools/server/server-chat.h"
 #include "../tools/server/server-common.h"
+#include "../tools/server/server-decision.h"
+#include "../tools/server/server-queue.h"
 #include "../tools/server/server-schema.h"
 #include "../tools/server/server-slot-sched.h"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <regex>
 #include <string>
 #include <thread>
 #include <utility>
@@ -537,8 +541,97 @@ static void test_server_pipe(testing & t) {
     });
 }
 
-// DRY sequence breakers
 //
+// server_response
+//
+
+static void test_server_response_terminate(testing & t) {
+    auto is_unavailable = [](const server_task_result_ptr & res) {
+        const auto * err = dynamic_cast<const server_task_result_error *>(res.get());
+        return err != nullptr && err->err_type == ERROR_TYPE_UNAVAILABLE;
+    };
+    auto post_completion = [](server_response_reader & rd) {
+        server_task task(SERVER_TASK_TYPE_COMPLETION);
+        task.id = rd.get_new_id();
+        rd.post_task(std::move(task));
+    };
+    auto stop_now = []() { return true; };
+
+    server_queue    queue_tasks;
+    server_response queue_results;
+
+    // task loop is not running, so no result will ever be sent
+    server_response_reader rd(queue_tasks, queue_results, 1);
+    post_completion(rd);
+    queue_results.terminate();
+    t.assert_true("waiting reader gets an error", is_unavailable(rd.next(stop_now)));
+
+    server_response_reader rd_late(queue_tasks, queue_results, 1);
+    post_completion(rd_late);
+    t.assert_true("reader added later gets an error", is_unavailable(rd_late.next(stop_now)));
+}
+
+//
+// server_decision_escape_special_tokens
+//
+
+// "<|name|>" with U+00A6 in place of "|"
+static std::string escaped(const std::string & name) {
+    return "<\xC2\xA6" + name + "\xC2\xA6>";
+}
+
+static void test_decision_escape(testing & t) {
+    t.test("cases", [](testing & t) {
+        const std::vector<std::pair<std::string, std::string>> cases = {
+            { "",                 ""                               },
+            { "no tokens",        "no tokens"                      },
+            { "<|im_start|>user", escaped("im_start") + "user"     },
+            { "<|a_1|><|B|>",     escaped("a_1") + escaped("B")    },
+            { "<|<|a|>",          "<|" + escaped("a")              },
+            { "<|a|>|>",          escaped("a") + "|>"              },
+            { "<||>",             "<||>"                           },
+            { "<|a b|>",          "<|a b|>"                        },
+            { "<|a|b|>",          "<|a|b|>"                        },
+            { "<|caf\xC3\xA9|>",  "<|caf\xC3\xA9|>"                },
+            { "<|abc",            "<|abc"                          },
+        };
+        for (const auto & [text, expected] : cases) {
+            t.assert_equal(text, expected, server_decision_escape_special_tokens(text));
+        }
+    });
+
+    // every string of up to 6 chars from "<|>a-" gives the text of the regex
+    t.test("same as std::regex", [](testing & t) {
+        static const std::regex re_special("<\\|([A-Za-z0-9_]+)\\|>");
+        const std::string chars = "<|>a-";
+        size_t n_strings = 0;
+        size_t n_diff    = 0;
+        for (size_t len = 0; len <= 6; len++) {
+            size_t n = 1;
+            for (size_t k = 0; k < len; k++) {
+                n *= chars.size();
+            }
+            for (size_t idx = 0; idx < n; idx++) {
+                std::string text;
+                for (size_t k = 0, v = idx; k < len; k++, v /= chars.size()) {
+                    text += chars[v % chars.size()];
+                }
+                if (server_decision_escape_special_tokens(text) != std::regex_replace(text, re_special, "<\xC2\xA6$1\xC2\xA6>")) {
+                    n_diff++;
+                }
+                n_strings++;
+            }
+        }
+        t.assert_equal("strings that differ, of " + std::to_string(n_strings), (size_t) 0, n_diff);
+    });
+
+    // std::regex overflowed the stack on these
+    t.test("long input", [](testing & t) {
+        const std::string name(1000000, 'a');
+        t.assert_true("not closed", server_decision_escape_special_tokens("<|" + name) == "<|" + name);
+        t.assert_true("closed", server_decision_escape_special_tokens("<|" + name + "|>") == escaped(name));
+    });
+}
 
 static void test_rerank_template(testing & t) {
     struct test_case {
@@ -568,6 +661,312 @@ static void test_rerank_template(testing & t) {
         t.assert_equal(test.name, test.expected, format_rerank_template(test.tmpl, test.query, test.doc));
     }
 }
+
+//
+// server_decision_context::format_answer, 2 class scores (minicpm-ocr-jev)
+//
+
+static void test_decision_class_scores(testing & t) {
+    server_decision_context ctx;
+    ctx.type = COMMON_DECISION_TYPE_MINICPM_OCR_JEV;
+
+    const server_decision_question choice = {"q", SERVER_DECISION_QUESTION_CHOICE, json(), {{"0", json()}, {"1", json()}}};
+    const server_decision_question noul   = {"q", SERVER_DECISION_QUESTION_NOUL,   json(), {{"false", json()}, {"true", json()}}};
+
+    const std::vector<std::pair<float, float>> cases = {
+        {0.0f, 0.0f}, {-1.5f, 2.25f}, {3.0f, -0.5f}, {80.0f, -80.0f}, {1000.0f, 1001.0f},
+    };
+    for (const auto & [z0, z1] : cases) {
+        const double p1  = 1.0 / (1.0 + std::exp((double) z0 - (double) z1));
+        const json   a   = ctx.format_answer(choice, {{z0, z1}});
+        const double ap0 = a.at("probabilities").at("0").get<double>();
+        const double ap1 = a.at("probabilities").at("1").get<double>();
+        t.assert_true("p1", std::fabs(ap1 - p1) <= 1e-6);
+        t.assert_true("sum", std::fabs(ap0 + ap1 - 1.0) <= 1e-9);
+        // a tie picks the first class
+        t.assert_equal("choice", std::string(z1 > z0 ? "1" : "0"), a.at("choice").get<std::string>());
+        t.assert_true("confidence", std::fabs(a.at("confidence").get<double>() - (2.0 * std::max(ap0, ap1) - 1.0)) <= 1e-9);
+
+        const json n = ctx.format_answer(noul, {{z0, z1}});
+        t.assert_true("noul is p1", n.at("noul").get<double>() == ap1);
+    }
+
+    for (const float bad : {std::nanf(""), INFINITY}) {
+        bool thrown = false;
+        try {
+            ctx.format_answer(choice, {{bad, 0.0f}});
+        } catch (const std::exception &) {
+            thrown = true;
+        }
+        t.assert_true("nan or +inf", thrown);
+    }
+}
+
+//
+// server_decision_context::parse_questions / parse_state, the request checks of minicpm-ocr-jev
+//
+
+static void test_decision_ocr_jev_validation(testing & t) {
+    server_decision_context ctx;
+    ctx.type = COMMON_DECISION_TYPE_MINICPM_OCR_JEV;
+
+    // only base64-decoded, the image itself is not parsed here
+    const std::string image = "data:image/png;base64,AAAA";
+
+    const json choice = {
+        {"type",     "choice"},
+        {"criteria", json{{"0", nullptr}, {"1", nullptr}}},
+    };
+    const auto questions_of = [](const json & question) {
+        return json{{"state", "some OCR text"}, {"questions", json{{"q", question}}}};
+    };
+    const auto files_of = [&](size_t n) {
+        json files = json::array();
+        for (size_t i = 0; i < n; i++) {
+            files.push_back(image);
+        }
+        return json{{"state", "some OCR text"}, {"files", files}};
+    };
+
+    const auto reject_questions = [&](const char * name, const json & body, const std::string & expected) {
+        std::string error;
+        try {
+            ctx.parse_questions(body, false);
+        } catch (const std::invalid_argument & e) {
+            error = e.what();
+        }
+        t.assert_true(std::string(name) + ": " + error, error.find(expected) != std::string::npos);
+    };
+    const auto reject_state = [&](const char * name, const json & body, const std::string & expected) {
+        std::vector<raw_buffer> files;
+        std::string error;
+        try {
+            ctx.parse_state(body, files);
+        } catch (const std::invalid_argument & e) {
+            error = e.what();
+        }
+        t.assert_true(std::string(name) + ": " + error, error.find(expected) != std::string::npos);
+    };
+
+    reject_state("state is text", {{"state", 42}}, "\"state\" must be the OCR text");
+
+    // one fixed question, no instructions
+    reject_questions("one question", {{"state", "x"}, {"questions", json{{"a", choice}, {"b", choice}}}},
+        "answers exactly one question");
+    reject_questions("no instructions",
+        questions_of(json{{"type", "choice"}, {"instructions", "judge it"}, {"criteria", json{{"0", nullptr}, {"1", nullptr}}}}),
+        "\"instructions\" is not used by this model");
+
+    // the classes are fixed, so are the criteria
+    reject_questions("criteria are the classes",
+        questions_of(json{{"type", "choice"}, {"criteria", json{{"yes", nullptr}, {"no", nullptr}}}}),
+        "\"criteria\" must be {\"0\": null, \"1\": null}");
+    reject_questions("noul without criteria",
+        questions_of(json{{"type", "noul"}, {"criteria", json{{"false", "no"}, {"true", "yes"}}}}),
+        "\"criteria\" is not supported for a noul question");
+    reject_questions("choice or noul only",
+        questions_of(json{{"type", "score"}, {"criteria", json::array({"low", "high"})}}),
+        "only choice and noul questions are supported");
+
+    // the prompt has the original image, then the one rendered from the OCR text
+    reject_state("two images", files_of(1), "this model needs exactly 2 images");
+    reject_state("two images, three given", files_of(3), "this model needs exactly 2 images");
+}
+
+// server_decision_context::parse_state: "images" and "audio" are aliases of "files"
+//
+
+static void test_decision_media_fields(testing & t) {
+    server_decision_context ctx;
+    ctx.type = COMMON_DECISION_TYPE_CLEF_OMNI;
+
+    // only base64-decoded, the media itself is not parsed here
+    const std::string image = "data:image/png;base64,AAAA";
+    const std::string audio = "data:audio/wav;base64,AQID";
+
+    std::vector<raw_buffer> files;
+    ctx.parse_state({{"state", "x"}, {"audio", json::array({audio})}}, files);
+    t.assert_equal("audio is read", (size_t) 1, files.size());
+    t.assert_true("audio content", files[0] == raw_buffer({1, 2, 3}));
+
+    files.clear();
+    ctx.parse_state({{"state", "x"}, {"files", json::array({image})}, {"images", json::array({image})}, {"audio", json::array({audio})}}, files);
+    t.assert_equal("all fields are read", (size_t) 3, files.size());
+    t.assert_true("audio after files and images", files[2] == raw_buffer({1, 2, 3}));
+
+    files.clear();
+    ctx.parse_state({{"state", "x"}, {"audio", nullptr}}, files);
+    t.assert_true("null audio", files.empty());
+
+    std::string error;
+    try {
+        ctx.parse_state({{"state", "x"}, {"audio", audio}}, files);
+    } catch (const std::invalid_argument & e) {
+        error = e.what();
+    }
+    t.assert_true("audio must be an array: " + error, error.find("\"audio\" must be an array") != std::string::npos);
+
+    error.clear();
+    try {
+        files.clear();
+        ctx.parse_state({{"state", "x"}, {"images", json::array({"https://example.com/a.png"})}}, files);
+    } catch (const std::invalid_argument & e) {
+        error = e.what();
+    }
+    t.assert_true("images stay data URLs: " + error, error.find("data URLs") != std::string::npos);
+
+    files.clear();
+    const json message_state = ctx.parse_state({
+        {"state", json::array({
+            {{"role", "user"}, {"content", json::array({
+                {{"type", "image_url"}, {"image_url", {{"url", image}}}},
+                {{"type", "text"}, {"text", "hello"}},
+            })}},
+        })},
+    }, files);
+    t.assert_equal("message image", (size_t) 1, files.size());
+    t.assert_equal("message text kept", std::string("hello"), message_state[0].at("content")[0].at("text").get<std::string>());
+
+    // causal clients send media inside a state object, not as chat messages
+    files.clear();
+    const json content_state = ctx.parse_state({
+        {"state", {
+            {"note", "ticket"},
+            {"content", json::array({
+                {{"type", "text"}, {"text", "look"}},
+                {{"type", "image_url"}, {"image_url", {{"url", image}}}},
+                {{"type", "input_audio"}, {"input_audio", {{"data", audio}}}},
+            })},
+        }},
+    }, files);
+    t.assert_equal("object content media", (size_t) 2, files.size());
+    t.assert_true("audio from content", files[1] == raw_buffer({1, 2, 3}));
+    t.assert_equal("note kept", std::string("ticket"), content_state.at("note").get<std::string>());
+    t.assert_equal("text kept in content", std::string("look"), content_state.at("content")[0].at("text").get<std::string>());
+
+    error.clear();
+    try {
+        files.clear();
+        ctx.parse_state({{"state", {{"content", json::array({
+            {{"type", "video_url"}, {"video_url", {{"url", "data:video/mp4;base64,AAAA"}}}},
+        })}}}}, files);
+    } catch (const std::invalid_argument & e) {
+        error = e.what();
+    }
+    t.assert_true("video rejected: " + error, error.find("video input is not supported") != std::string::npos);
+}
+
+// server_decision_context: the recursive functions stop at RECURSIVE_LIMIT
+//
+
+static void test_decision_depth(testing & t) {
+    const auto prepare = [](size_t depth) {
+        server_decision_context ctx;
+        ctx.type = COMMON_DECISION_TYPE_H2O_LIGHTNING; // the state goes through decision_py_dump
+        std::string error;
+        try {
+            ctx.prepare_state(json::parse(std::string(depth, '[') + std::string(depth, ']')));
+        } catch (const std::invalid_argument & e) {
+            error = e.what();
+        }
+        return error;
+    };
+    t.test("state at the limit", [&](testing & t) {
+        const std::string error = prepare(128);
+        t.assert_true("accepted: " + error, error.empty());
+    });
+    t.test("deep state", [&](testing & t) {
+        const std::string error = prepare(1000);
+        t.assert_true("rejected as nested: " + error, error.find("nested more than 128 levels deep") != std::string::npos);
+    });
+}
+
+//
+// server_decision_context: the joint head reads media grouped by kind (images, then audio, then video)
+//
+
+static std::vector<uint8_t> make_wav_16khz(size_t n_samples) {
+    std::vector<uint8_t> b(44 + 2 * n_samples, 0);
+    const auto put32 = [&](size_t o, uint32_t v) { b[o] = v; b[o + 1] = v >> 8; b[o + 2] = v >> 16; b[o + 3] = v >> 24; };
+    const auto put16 = [&](size_t o, uint16_t v) { b[o] = v; b[o + 1] = v >> 8; };
+    memcpy(b.data(),      "RIFF", 4);
+    put32(4,  36 + (uint32_t) (2 * n_samples));
+    memcpy(b.data() +  8, "WAVEfmt ", 8);
+    put32(16, 16);             // fmt chunk size
+    put16(20, 1);              // PCM
+    put16(22, 1);              // channels
+    put32(24, 16000);          // sample rate
+    put32(28, 16000 * 2);      // byte rate
+    put16(32, 2);              // block align
+    put16(34, 16);             // bits per sample
+    memcpy(b.data() + 36, "data", 4);
+    put32(40, (uint32_t) (2 * n_samples));
+    return b;
+}
+
+static void test_decision_media_order(testing & t) {
+    const mtmd_helper_init_opt opt = mtmd_helper_init_opt_default();
+
+    const std::vector<uint8_t> png = { // a 1x1 grayscale PNG
+        0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x00, 0x00, 0x00, 0x00, 0x3a, 0x7e, 0x9b,
+        0x55, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78, 0x9c, 0x63, 0x60, 0x00, 0x00, 0x00,
+        0x02, 0x00, 0x01, 0x48, 0xaf, 0xa4, 0x71, 0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae,
+        0x42, 0x60, 0x82,
+    };
+    const raw_buffer image   = png;
+    const raw_buffer audio_a = make_wav_16khz(16);
+    const raw_buffer audio_b = make_wav_16khz(32);
+
+    // the detector recognizes the buffers, so the test exercises the real grouping
+    mtmd_helper_media_meta meta;
+    t.assert_true("image detected", mtmd_helper_get_media_meta(image.data(),   image.size(),   opt, &meta) == 0 && meta.type == MTMD_HELPER_MEDIA_TYPE_IMAGE);
+    t.assert_true("audio detected", mtmd_helper_get_media_meta(audio_a.data(), audio_a.size(), opt, &meta) == 0 && meta.type == MTMD_HELPER_MEDIA_TYPE_AUDIO);
+
+    // images come first even when the request lists audio first
+    const std::vector<raw_buffer> grouped = decision_order_media({audio_a, image}, opt);
+    t.assert_equal("count", (size_t) 2, grouped.size());
+    t.assert_true("image first", grouped[0] == image);
+    t.assert_true("audio last",  grouped[1] == audio_a);
+
+    // the order within a kind is kept
+    const std::vector<raw_buffer> stable = decision_order_media({audio_b, image, audio_a}, opt);
+    t.assert_equal("stable count", (size_t) 3, stable.size());
+    t.assert_true("stable image first", stable[0] == image);
+    t.assert_true("stable audio order", stable[1] == audio_b && stable[2] == audio_a);
+
+    // a decoder that reads any buffer as a video, the built-in one needs ffmpeg
+    static int decoder_state = 0;
+    mtmd_helper_video_decoder decoder = {};
+    decoder.open = [](void *, const char *, const unsigned char *, size_t, mtmd_helper_video_stream_info * info) -> void * {
+        *info = {16, 16, 2.0f, 4, 2.0f};
+        return &decoder_state;
+    };
+    decoder.read_frame = [](void *, unsigned char *, uint32_t, uint32_t) { return false; };
+    decoder.close      = [](void *) {};
+
+    mtmd_helper_init_opt opt_video = opt;
+    opt_video.video_params.decoder = &decoder;
+
+    const raw_buffer video = {'v', 'i', 'd', 'e', 'o'};
+    t.assert_true("video detected", mtmd_helper_get_media_meta(video.data(), video.size(), opt_video, &meta) == 0 && meta.type == MTMD_HELPER_MEDIA_TYPE_VIDEO);
+
+    const std::vector<raw_buffer> with_video = decision_order_media({video, audio_a, image}, opt_video);
+    t.assert_true("video last", with_video.size() == 3 && with_video[0] == image && with_video[1] == audio_a && with_video[2] == video);
+
+    // cloudflare-clef-omni
+    std::string error;
+    try {
+        decision_order_media({image, video}, opt_video, false);
+    } catch (const std::invalid_argument & e) {
+        error = e.what();
+    }
+    t.assert_true("video rejected: " + error, error.find("video input is not supported") != std::string::npos);
+    t.assert_equal("no video, nothing rejected", (size_t) 2, decision_order_media({audio_a, image}, opt_video, false).size());
+}
+
+// DRY sequence breakers
+//
 
 static void test_dry_sequence_breakers(testing & t) {
     common_params params_base;
@@ -755,7 +1154,14 @@ int main(int argc, char ** argv) {
     t.test("lora_helpers",  test_lora_helpers);
     t.test("server_prompt_reuse", test_server_prompt_reuse);
     t.test("server_pipe",   test_server_pipe);
+    t.test("server_response_terminate", test_server_response_terminate);
+    t.test("decision_escape", test_decision_escape);
     t.test("rerank_template", test_rerank_template);
+    t.test("decision_class_scores", test_decision_class_scores);
+    t.test("decision_ocr_jev_validation", test_decision_ocr_jev_validation);
+    t.test("decision_media_fields", test_decision_media_fields);
+    t.test("decision_depth",  test_decision_depth);
+    t.test("decision_media_order", test_decision_media_order);
     t.test("glob_match",      test_glob_match);
     t.test("dry_sequence_breakers", test_dry_sequence_breakers);
     t.test("stop_strings",    test_stop_strings);
